@@ -1,0 +1,10 @@
+- insert:
+    - id: video-asr-summary
+      name: '@local/video-asr-summary'
+      config:
+        python: 'C:\Users\admin\.dsh\dsh-runtimes\dsh-next-primary-runtime\dependencies\python\python.exe'
+        ffmpeg: 'C:\Users\admin\AppData\Roaming\npm\ffmpeg.exe'
+        model: 'C:\Users\admin\.dsh\video-models\sensevoice\model.int8.onnx'
+        tokens: 'C:\Users\admin\.dsh\video-models\sensevoice\tokens.txt'
+        numThreads: 3
+        transcriptLimitChars: 30000
