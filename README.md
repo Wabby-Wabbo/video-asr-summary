@@ -1,14 +1,16 @@
 # video-asr-summary
 
-DeepSeek Harness (DSH) 插件：把 B 站视频本地下载并语音识别成文字稿，可选生成结构化大纲总结。
+DeepSeek Harness (DSH) 插件：获取 B 站视频的完整口播内容（字幕优先、本地转写兜底），可选生成结构化大纲总结。
 
 全程本地、免费、无需登录，音频不出本机。
 
 ## 功能
 
 - 注册全局工具 `video_asr`，任何会话里的 agent 都能调用。
-- 流程：yt-dlp 下载音频 → ffmpeg 转 16kHz → 本地 SenseVoice（sherpa-onnx）转写 →（可选）用 profile 默认模型总结。
-- 参数：`url`（B 站链接 / BV 号）、`summarize`（是否总结，缺省只返回文字稿）。
+- **字幕优先**：先用 yt-dlp 取 B 站 CC/AI 字幕（秒级），取不到才走本地转写。
+- **本地转写兜底**：yt-dlp 下载音频 → ffmpeg 转 16kHz → 本地 SenseVoice（sherpa-onnx）转写。
+- **带时间戳**：字幕与转写结果都按 `[mm:ss] 内容` 输出。
+- 参数：`url`（B 站链接 / BV 号）、`summarize`（是否总结）、`forceAsr`（跳过字幕强制转写）。
 
 ## 依赖（外部工具）
 
@@ -39,6 +41,8 @@ DeepSeek Harness (DSH) 插件：把 B 站视频本地下载并语音识别成文
 | `tokens` | SenseVoice `tokens.txt` 路径 |
 | `numThreads` | 转写线程数（默认 3，留核给 DSH） |
 | `transcriptLimitChars` | 总结时喂给模型的文字稿字数上限 |
+| `sessdata` | B 站登录态（SESSDATA），取字幕必需；缺省自动复用 dsh-video-insight 的凭证文件 |
+| `subtitleFirst` | 是否字幕优先（默认 true） |
 
 ## 许可
 
