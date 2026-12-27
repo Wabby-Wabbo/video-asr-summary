@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Bilibili local transcription & summary",
+    "description": "Download a Bilibili video, transcribe it locally with SenseVoice, and optionally generate a structured outline summary. Free, no login, audio stays on this machine."
+  }
+}
