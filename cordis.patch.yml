@@ -8,3 +8,5 @@
         tokens: 'C:\Users\admin\.dsh\video-models\sensevoice\tokens.txt'
         numThreads: 3
         transcriptLimitChars: 30000
+        sessdata: ''
+        subtitleFirst: true
