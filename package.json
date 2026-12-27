@@ -1,6 +1,6 @@
 {
   "name": "@local/video-asr-summary",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "B 站视频本地语音识别（SenseVoice）转写与总结插件",
