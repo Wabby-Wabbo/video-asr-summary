@@ -1,0 +1,17 @@
+{
+  "name": "@local/video-asr-summary",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "B 站视频本地语音识别（SenseVoice）转写与总结插件",
+  "exports": { ".": "./index.js" },
+  "engines": { "dsh": "^0.3.0-rc.3" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "files": [
+    "index.js",
+    "transcribe.py",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ]
+}
