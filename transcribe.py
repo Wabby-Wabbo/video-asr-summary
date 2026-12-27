@@ -28,6 +28,9 @@ for start in range(0, len(samples), CHUNK):
     stream = recognizer.create_stream()
     stream.accept_waveform(sample_rate, chunk)
     recognizer.decode_stream(stream)
-    parts.append(stream.result.text)
+    t = start / sample_rate
+    mm = int(t // 60)
+    ss = int(t % 60)
+    parts.append(f'[{mm:02d}:{ss:02d}] ' + stream.result.text)
 
-print(''.join(parts))
+print('\n'.join(parts))
