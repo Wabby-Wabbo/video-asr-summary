@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,8 @@ const DEFAULTS = {
   tokens: '',
   numThreads: 3,
   transcriptLimitChars: 30000,
+  sessdata: '',
+  subtitleFirst: true,
 };
 
 function settings(config) {
@@ -69,6 +71,68 @@ async function summarizeWithLlm(llm, route, title, transcript, budget) {
   return text.trim();
 }
 
+/* ---------------------- 字幕优先：用 yt-dlp 下载字幕（规避 B站对 Node 的 WAF 封禁） ---------------------- */
+
+/** 解析 VTT/SRT 为 `[mm:ss] 文本` 行。 */
+function parseSubtitle(content) {
+  const lines = String(content).split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!lines[i].includes('-->')) continue;
+    const m = /^(\d{1,2}):(\d{2})[:.](\d{2})/.exec(lines[i]);
+    if (!m) continue;
+    const mm = String(m[1]).padStart(2, '0');
+    const ss = m[2];
+    const texts = [];
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() !== '') {
+      texts.push(lines[j].trim());
+      j += 1;
+    }
+    if (texts.length) out.push(`[${mm}:${ss}] ${texts.join(' ')}`);
+    i = j;
+  }
+  return out.join('\n');
+}
+
+/**
+ * 用 yt-dlp 下载 B 站字幕（CC + AI），返回 { available, source, text } 或 { available: false }。
+ * 借鉴 BiliDigest「有 CC 优先用 CC，没有才用 AI」——yt-dlp 的 --write-subs 是 CC、--write-auto-subs 是 AI。
+ */
+async function fetchSubtitleViaYtdlp(bvid, python, sessdata) {
+  const workdir = await mkdtemp(join(tmpdir(), 'bili-sub-'));
+  try {
+    const outBase = join(workdir, 'sub');
+    const args = [
+      '-m', 'yt_dlp',
+      '--write-subs', '--write-auto-subs',
+      '--sub-langs', 'zh.*',
+      '--skip-download',
+      '--sub-format', 'vtt/srt/best',
+      '-o', `${outBase}.%(ext)s`,
+      '--no-warnings',
+      ...(sessdata ? ['--add-header', `Cookie: SESSDATA=${sessdata}`] : []),
+      `https://www.bilibili.com/video/${bvid}`,
+    ];
+    await execFileAsync(python, args, { timeout: 180000, maxBuffer: 10 * 1024 * 1024 });
+    const files = await readdir(workdir);
+    // 优先 CC（sub），其次 AI（auto）
+    const picked = files.find((f) => /\.(vtt|srt)$/.test(f) && !f.includes('auto'))
+      ?? files.find((f) => /\.(vtt|srt)$/.test(f));
+    if (!picked) return { available: false };
+    const content = await readFile(join(workdir, picked), 'utf8');
+    const text = parseSubtitle(content);
+    if (text.length < 20) return { available: false };
+    return { available: true, source: `B站字幕（${picked}）`, text };
+  } catch {
+    return { available: false };
+  } finally {
+    await rm(workdir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/* ---------------------------------- 工具逻辑 ---------------------------------- */
+
 export function apply(ctx, config) {
   const ai = { llm: null, agentDefaultModel: null };
   ctx.inject(['llm', 'agentDefaultModel'], (aiCtx) => {
@@ -83,15 +147,18 @@ export function apply(ctx, config) {
   const tool = {
     name: 'video_asr',
     description:
-      '把 B 站视频本地下载并语音识别（SenseVoice）成文字稿，可选生成结构化大纲总结。' +
-      '当用户要求总结、转写、了解 B 站视频的完整口播内容（而不仅是标题/简介/官方章节）时使用本工具。' +
-      '流程：yt-dlp 下载音频 → ffmpeg 转 16kHz → 本地 SenseVoice 转写 → （可选）用模型总结。' +
-      '全程本地、免费、无需登录，音频不出本机。链接支持完整 URL、b23.tv 短链、BV 号。',
+      '获取 B 站视频的完整口播内容：优先取 B 站字幕（CC/AI，秒级），没有字幕再本地下载+语音识别（SenseVoice），' +
+      '可选生成结构化大纲总结。当用户要求总结、转写、了解 B 站视频的完整内容时使用本工具。' +
+      '链接支持完整 URL、b23.tv 短链、BV 号。',
     parameters: {
       url: { type: 'string', required: true, description: 'B 站视频链接或 BV 号' },
       summarize: {
         type: 'boolean',
-        description: '是否把转写稿交给模型总结成大纲。缺省 false（只返回文字稿）；用户要「总结」时设 true。',
+        description: '是否把文字稿交给模型总结成大纲。缺省 false（只返回文字稿）；用户要「总结」时设 true。',
+      },
+      forceAsr: {
+        type: 'boolean',
+        description: '跳过字幕，强制走本地语音识别（用于字幕不全或想要本地转写的情况）。缺省 false。',
       },
     },
     output: {
@@ -103,55 +170,79 @@ export function apply(ctx, config) {
       const url = String(args?.url ?? '').trim();
       if (!url) throw new Error('需要 url 参数');
       const wantSummary = args?.summarize === true;
+      const forceAsr = args?.forceAsr === true;
 
       const bvidMatch = /BV[0-9A-Za-z]{10}/.exec(url);
       if (!bvidMatch) throw new Error(`无法识别的 B 站视频链接：${url.slice(0, 80)}`);
       const bvid = bvidMatch[0];
 
       const python = String(s.python ?? '').trim() || 'python';
-      const model = String(s.model ?? '').trim() || join(homedir(), '.dsh', 'video-models', 'sensevoice', 'model.int8.onnx');
-      const tokens = String(s.tokens ?? '').trim() || join(homedir(), '.dsh', 'video-models', 'sensevoice', 'tokens.txt');
-      const transcribePy = fileURLToPath(new URL('./transcribe.py', import.meta.url));
 
-      const workdir = await mkdtemp(join(tmpdir(), 'video-asr-'));
-      const wav = join(workdir, 'audio.wav');
-      try {
-        // 1. 下载 + 转 16kHz wav
-        const ytdlpArgs = [
-          '-m', 'yt_dlp', '-f', 'bestaudio', '-x', '--audio-format', 'wav',
-          '--postprocessor-args', '-ar 16000 -ac 1',
-          ...(s.ffmpeg ? ['--ffmpeg-location', s.ffmpeg] : []),
-          '-o', wav, '--no-warnings',
-          `https://www.bilibili.com/video/${bvid}`,
-        ];
-        await execFileAsync(python, ytdlpArgs, { timeout: 30 * 60 * 1000, maxBuffer: 10 * 1024 * 1024 });
-
-        // 2. SenseVoice 转写
-        const { stdout } = await execFileAsync(
-          python,
-          [transcribePy, model, tokens, wav, String(s.numThreads)],
-          { timeout: 2 * 60 * 60 * 1000, maxBuffer: 100 * 1024 * 1024 },
-        );
-        const transcript = String(stdout ?? '').trim();
-        if (!transcript) throw new Error('转写结果为空');
-
-        // 3. 可选：总结
-        if (wantSummary) {
-          const route = currentRoute(ai, config);
-          if (!route?.provider || !route?.model) {
-            return `${transcript}\n\n（当前没有可用模型，无法生成总结，以上为完整文字稿）`;
-          }
-          if (!ai.llm?.stream) {
-            return `${transcript}\n\n（当前 profile 未挂载 LLM 服务，无法生成总结，以上为完整文字稿）`;
-          }
-          const summary = await summarizeWithLlm(ai.llm, route, `BV${bvid}`, transcript, s.transcriptLimitChars);
-          return summary;
+      // SESSDATA：优先 config，其次复用 dsh-video-insight 的凭证文件
+      let sessdata = String(s.sessdata ?? '').trim();
+      if (!sessdata) {
+        try {
+          const cred = JSON.parse(await readFile(join(homedir(), '.dsh', 'video-credentials.json'), 'utf8'));
+          sessdata = String(cred?.bilibiliCookie ?? '').trim();
+        } catch {
+          // 没有凭证文件，忽略
         }
-
-        return transcript;
-      } finally {
-        await rm(workdir, { recursive: true, force: true }).catch(() => {});
       }
+
+      // 1. 优先取 B 站字幕（yt-dlp，规避 Node 被 WAF 封禁）
+      let source = 'SenseVoice 本地语音识别';
+      let transcript = '';
+      if (!forceAsr && s.subtitleFirst !== false && sessdata) {
+        const sub = await fetchSubtitleViaYtdlp(bvid, python, sessdata);
+        if (sub.available) {
+          transcript = sub.text;
+          source = sub.source;
+        }
+      }
+
+      // 2. 字幕不可用 → 本地 ASR
+      if (!transcript) {
+        const model = String(s.model ?? '').trim() || join(homedir(), '.dsh', 'video-models', 'sensevoice', 'model.int8.onnx');
+        const tokens = String(s.tokens ?? '').trim() || join(homedir(), '.dsh', 'video-models', 'sensevoice', 'tokens.txt');
+        const transcribePy = fileURLToPath(new URL('./transcribe.py', import.meta.url));
+
+        const workdir = await mkdtemp(join(tmpdir(), 'video-asr-'));
+        const wav = join(workdir, 'audio.wav');
+        try {
+          const ytdlpArgs = [
+            '-m', 'yt_dlp', '-f', 'bestaudio', '-x', '--audio-format', 'wav',
+            '--postprocessor-args', '-ar 16000 -ac 1',
+            ...(s.ffmpeg ? ['--ffmpeg-location', s.ffmpeg] : []),
+            '-o', wav, '--no-warnings',
+            `https://www.bilibili.com/video/${bvid}`,
+          ];
+          await execFileAsync(python, ytdlpArgs, { timeout: 30 * 60 * 1000, maxBuffer: 10 * 1024 * 1024 });
+          const { stdout } = await execFileAsync(
+            python,
+            [transcribePy, model, tokens, wav, String(s.numThreads)],
+            { timeout: 2 * 60 * 60 * 1000, maxBuffer: 100 * 1024 * 1024 },
+          );
+          transcript = String(stdout ?? '').trim();
+          if (!transcript) throw new Error('转写结果为空');
+        } finally {
+          await rm(workdir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      // 3. 可选：总结
+      if (wantSummary) {
+        const route = currentRoute(ai, config);
+        if (!route?.provider || !route?.model) {
+          return `${transcript}\n\n（当前没有可用模型，无法生成总结，以上为完整文字稿）`;
+        }
+        if (!ai.llm?.stream) {
+          return `${transcript}\n\n（当前 profile 未挂载 LLM 服务，无法生成总结，以上为完整文字稿）`;
+        }
+        const summary = await summarizeWithLlm(ai.llm, route, `BV${bvid}`, transcript, s.transcriptLimitChars);
+        return `${summary}\n\n---\n字幕来源：${source}`;
+      }
+
+      return `${transcript}\n\n---\n字幕来源：${source}`;
     },
   };
 
